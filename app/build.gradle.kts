@@ -24,9 +24,9 @@ android {
     defaultConfig {
         applicationId = "com.axora.app"
         minSdk = 26
-        targetSdk = 36
-        versionCode = 15
-        versionName = "1.7.4"
+        targetSdk = 37
+        versionCode = 16
+        versionName = "1.8.0"
     }
 
     signingConfigs {
@@ -130,6 +130,5 @@ dependencies {
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     androidTestImplementation(libs.androidx.test.junit)
-    // Свежий espresso: старые версии ломаются на Android 17 (InputManager.getInstance)
-    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
+    androidTestImplementation(libs.espresso.core)
 }

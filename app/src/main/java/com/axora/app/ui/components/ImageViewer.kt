@@ -142,7 +142,7 @@ fun ImageViewerDialog(
 @Composable
 private fun ZoomableImage(path: String, onZoomChanged: (Boolean) -> Unit) {
     val context = LocalContext.current
-    val file = File(path)
+    val file = remember(path) { File(path) }
     if (path.isEmpty() || !file.exists()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Icon(
@@ -165,6 +165,10 @@ private fun ZoomableImage(path: String, onZoomChanged: (Boolean) -> Unit) {
         return Offset(value.x.coerceIn(-maxX, maxX), value.y.coerceIn(-maxY, maxY))
     }
 
+    // Запрос на файл один: жесты зума не должны пересобирать ImageRequest.
+    val imageRequest = remember(file.path) {
+        ImageRequest.Builder(context).data(file).crossfade(true).build()
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -192,7 +196,7 @@ private fun ZoomableImage(path: String, onZoomChanged: (Boolean) -> Unit) {
         contentAlignment = Alignment.Center
     ) {
         AsyncImage(
-            model = ImageRequest.Builder(context).data(file).crossfade(true).build(),
+            model = imageRequest,
             contentDescription = stringResource(R.string.cd_generated_image),
             modifier = Modifier
                 .fillMaxWidth()

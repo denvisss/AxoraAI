@@ -32,6 +32,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -95,6 +96,8 @@ import com.axora.app.domain.model.GenerationStats
 import com.axora.app.domain.model.GenerationType
 import com.axora.app.domain.model.ImageFormat
 import com.axora.app.domain.model.ImageModel
+import com.axora.app.domain.model.ImageStyle
+import com.axora.app.domain.model.Persona
 import com.axora.app.domain.model.TextModel
 import com.axora.app.domain.model.PromptTemplate
 import com.axora.app.ui.components.*
@@ -111,9 +114,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -122,16 +125,23 @@ fun ChatScreen(
     templateViewModel: TemplateViewModel,
     onSettingsClick: () -> Unit,
     onGalleryClick: () -> Unit = {},
-    requestInputFocus: Boolean = false
+    requestInputFocus: Boolean = false,
+    onRequestNotifications: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val templates by templateViewModel.templates.collectAsState()
+    val imageModels by viewModel.imageModels.collectAsState()
     var inputText by rememberSaveable { mutableStateOf("") }
     val context = LocalContext.current
     val listState = rememberLazyListState()
     val scheme = MaterialTheme.colorScheme
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val enhancingPrompt by viewModel.enhancingPrompt.collectAsState()
+    // Тексты для snackbar берём из композиции: context.getString не обновляется при смене языка.
+    val enhancedMessage = stringResource(R.string.prompt_enhanced)
+    val enhancedFailedMessage = stringResource(R.string.prompt_enhance_failed)
+    val undoLabel = stringResource(R.string.undo)
     val comingSoonVideo = stringResource(R.string.coming_soon_video)
     val comingSoonAudio = stringResource(R.string.coming_soon_audio)
     val isOffline = rememberIsOffline()
@@ -140,6 +150,8 @@ fun ChatScreen(
     var editMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var editText by remember { mutableStateOf("") }
     var editImageMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    // Черновик своего системного промпта: null — диалог закрыт.
+    var customPersonaDraft by remember { mutableStateOf<String?>(null) }
     var editImageText by remember { mutableStateOf("") }
     var showClearDialog by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
@@ -234,7 +246,31 @@ fun ChatScreen(
 
     val saveMedia = rememberMediaSaver()
 
-    val imageMessages = uiState.messages.filter { it.isImageMessage() }
+    // Фильтр по картинкам нужен только для просмотрщика: считаем его при изменении
+    // истории, а не на каждый кадр, и держим карту id→индекс вместо indexOf по списку.
+    val imageMessages = remember(uiState.messages) {
+        uiState.messages.filter { it.isImageMessage() }
+    }
+    val imageIndexById = remember(imageMessages) {
+        imageMessages.withIndex().associate { (index, message) -> message.id to index }
+    }
+
+    // Стабильный набор колбэков: все баблы получают один и тот же объект, поэтому при
+    // стриминге (меняется только streamingText) Compose пропускает их перекомпоновку.
+    val messageActions = remember(viewModel, context, saveMedia, imageIndexById) {
+        MessageActions(
+            onRetry = { viewModel.retry(it) },
+            onClick = { actionMessage = it },
+            onImageClick = { message -> imageIndexById[message.id]?.let { viewerIndex = it } },
+            onDownload = { saveMedia(it) },
+            onShare = { shareMedia(context, it) },
+            onEditImage = { message ->
+                editImageMessage = message
+                editImageText = ""
+            },
+            onRegenerate = { viewModel.regenerate(it) }
+        )
+    }
 
     val haptic = LocalHapticFeedback.current
     val generationCompleted by viewModel.generationCompleted.collectAsState()
@@ -249,14 +285,15 @@ fun ChatScreen(
 
     // Автоскролл только когда пользователь у низа списка; если прокрутил историю —
     // не тащим насильно, вместо этого показываем кнопку «вниз».
-    var userScrolledUp by remember { mutableStateOf(false) }
     var autoScrollTarget by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
-        snapshotFlow { listState.firstVisibleItemIndex to listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
-            .collect { (first, last) ->
-                val total = listState.layoutInfo.totalItemsCount
-                userScrolledUp = total > 0 && last != null && last < total - 1
-            }
+    // derivedStateOf вместо ручного состояния из snapshotFlow: значение пересчитывается
+    // только при смене видимого диапазона, без лишних записей состояния на каждый кадр скролла.
+    val userScrolledUp by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf false
+            info.totalItemsCount > 0 && last < info.totalItemsCount - 1
+        }
     }
     // Смена вкладки: мгновенный переход к последнему сообщению без анимации.
     var initialJumpDone by remember(uiState.selectedType) { mutableStateOf(false) }
@@ -266,7 +303,6 @@ fun ChatScreen(
     LaunchedEffect(uiState.messages.size, initialJumpDone) {
         if (!initialJumpDone && uiState.messages.isNotEmpty()) {
             initialJumpDone = true
-            userScrolledUp = false
             listState.scrollToItem(uiState.messages.size - 1)
         }
     }
@@ -291,7 +327,6 @@ fun ChatScreen(
             listState.animateScrollToItem(
                 (uiState.messages.size - 1).coerceAtLeast(0)
             )
-            userScrolledUp = false
         }
     }
 
@@ -319,7 +354,7 @@ fun ChatScreen(
         if (added > 1) adjustScrollOnGrow = false
     }
 
-    LaunchedEffect(searchQuery) {
+    LaunchedEffect(searchQuery, showSearchDialog) {
         if (!showSearchDialog) return@LaunchedEffect
         delay(300)
         if (searchQuery.length >= 2) {
@@ -434,19 +469,7 @@ fun ChatScreen(
                             MessageBubble(
                                 modifier = Modifier.animateItem(),
                                 message = message,
-                                onRetry = { viewModel.retry(message) },
-                                onClick = { actionMessage = message },
-                                onImageClick = {
-                                    val index = imageMessages.indexOf(message)
-                                    if (index >= 0) viewerIndex = index
-                                },
-                                onDownload = { saveMedia(message) },
-                                onShare = { shareMedia(context, message) },
-                                onEditImage = {
-                                    editImageMessage = message
-                                    editImageText = ""
-                                },
-                                onRegenerate = { viewModel.regenerate(message) }
+                                actions = messageActions
                             )
                         }
                         if (streamingVisible) {
@@ -544,8 +567,10 @@ fun ChatScreen(
                 exit = fadeOut(tween(120)) + shrinkVertically(tween(120))
             ) {
                 Row(
+                    // Три чипа в строке уже не помещаются на узких экранах — прокрутка по горизонтали.
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -561,17 +586,28 @@ fun ChatScreen(
                                 ImageFormat.valueOf(it.id).let(viewModel::setImageFormat)
                             }
                         )
-                        val imageModels = viewModel.availableImageModels()
+                        val modelItems = remember(imageModels) {
+                            imageModels.map {
+                                PickerItem(id = it.id, title = it.displayName, subtitle = it.description)
+                            }
+                        }
                         PickerChip(
                             label = stringResource(R.string.picker_model),
                             value = imageModels.firstOrNull { it.id == uiState.imageModel }?.displayName
                                 ?: ImageModel.byId(uiState.imageModel)?.displayName
                                 ?: ImageModel.DEFAULT.displayName,
-                            items = imageModels.map {
-                                PickerItem(id = it.id, title = it.displayName, subtitle = it.description)
-                            },
+                            items = modelItems,
                             selectedId = uiState.imageModel,
                             onSelect = { viewModel.setImageModel(it.id) }
+                        )
+                        PickerChip(
+                            label = stringResource(R.string.picker_style),
+                            value = stringResource(uiState.imageStyle.titleRes),
+                            items = ImageStyle.entries.map {
+                                PickerItem(id = it.name, title = stringResource(it.titleRes))
+                            },
+                            selectedId = uiState.imageStyle.name,
+                            onSelect = { ImageStyle.byName(it.id).let(viewModel::setImageStyle) }
                         )
                     } else {
                         PickerChip(
@@ -582,6 +618,22 @@ fun ChatScreen(
                             },
                             selectedId = uiState.textModel,
                             onSelect = { viewModel.setTextModel(it.id) }
+                        )
+                        val persona = Persona.byId(uiState.personaId) ?: Persona.ASSISTANT
+                        PickerChip(
+                            label = stringResource(R.string.picker_persona),
+                            value = stringResource(persona.titleRes),
+                            items = Persona.catalog.map {
+                                PickerItem(id = it.id, title = stringResource(it.titleRes), subtitle = stringResource(it.descriptionRes))
+                            },
+                            selectedId = persona.id,
+                            onSelect = { item ->
+                                if (item.id == Persona.ID_CUSTOM) {
+                                    customPersonaDraft = viewModel.customSystemPrompt()
+                                } else {
+                                    viewModel.setPersona(item.id)
+                                }
+                            }
                         )
                     }
                 }
@@ -654,6 +706,7 @@ fun ChatScreen(
                 onValueChange = { inputText = it },
                 onSend = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onRequestNotifications()
                     viewModel.sendMessage(inputText)
                     inputText = ""
                 },
@@ -668,7 +721,26 @@ fun ChatScreen(
                 onStopVoice = { stopVoiceInput() },
                 isGenerating = uiState.isGenerating,
                 isListening = isListening,
-                focusRequester = focusRequester
+                focusRequester = focusRequester,
+                canEnhancePrompt = uiState.selectedType == GenerationType.IMAGE,
+                enhancingPrompt = enhancingPrompt,
+                onEnhancePrompt = {
+                    val original = inputText
+                    scope.launch {
+                        val improved = viewModel.enhancePrompt(original)
+                        if (improved == null) {
+                            snackbarHostState.showSnackbar(enhancedFailedMessage)
+                        } else {
+                            inputText = improved
+                            val result = snackbarHostState.showSnackbar(
+                                message = enhancedMessage,
+                                actionLabel = undoLabel,
+                                withDismissAction = true
+                            )
+                            if (result == SnackbarResult.ActionPerformed) inputText = original
+                        }
+                    }
+                }
             )
         }
         }
@@ -957,6 +1029,40 @@ fun ChatScreen(
         )
     }
 
+    // Свой системный промпт: диалог открывается при выборе персоны «Свой».
+    customPersonaDraft?.let { draft ->
+        AlertDialog(
+            onDismissRequest = { customPersonaDraft = null },
+            title = { Text(stringResource(R.string.persona_dialog_title)) },
+            text = {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { customPersonaDraft = it },
+                    label = { Text(stringResource(R.string.persona_custom_label)) },
+                    placeholder = { Text(stringResource(R.string.persona_custom_hint)) },
+                    minLines = 3,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = draft.isNotBlank(),
+                    onClick = {
+                        viewModel.setCustomSystemPrompt(draft)
+                        viewModel.setPersona(Persona.ID_CUSTOM)
+                        customPersonaDraft = null
+                    }
+                ) { Text(stringResource(R.string.save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { customPersonaDraft = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
+
     editImageMessage?.let { message ->
         val presetSimilar = stringResource(R.string.edit_preset_similar)
         val presetStyle = stringResource(R.string.edit_preset_style)
@@ -1096,15 +1202,19 @@ fun rememberMediaSaver(): (ChatMessage) -> Unit {
         if (granted && message != null) performSave(context, scope, message)
         else Toast.makeText(context, noStoragePermission, Toast.LENGTH_SHORT).show()
     }
-    return { message ->
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingSave = message
-            storageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        } else {
-            performSave(context, scope, message)
+    // Одна и та же лямбда между кадрами: иначе её новая идентичность тянула бы за собой
+    // перекомпоновку всех баблов (она входит в MessageActions).
+    return remember(context, scope, noStoragePermission, storageLauncher) {
+        { message ->
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingSave = message
+                storageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            } else {
+                performSave(context, scope, message)
+            }
         }
     }
 }
@@ -1121,8 +1231,12 @@ fun copyToClipboard(context: Context, text: String) {
     clipboard.setPrimaryClip(ClipData.newPlainText("Axora", text))
     Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
 }
+// Форматтер один на процесс: раньше SimpleDateFormat создавался на каждый вызов,
+// то есть на каждую строку поиска при каждом кадре.
+private val searchDateFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")
+
 private fun formatDate(timestamp: Long): String =
-    SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(timestamp))
+    searchDateFormatter.format(Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()))
 
 private fun textModelDisplayName(modelId: String): String =
     TextModel.byId(modelId)?.displayName ?: TextModel.catalog.first().displayName
@@ -1185,7 +1299,10 @@ fun BottomInputBar(
     onStopVoice: () -> Unit,
     isGenerating: Boolean,
     isListening: Boolean,
-    focusRequester: FocusRequester? = null
+    focusRequester: FocusRequester? = null,
+    canEnhancePrompt: Boolean = false,
+    enhancingPrompt: Boolean = false,
+    onEnhancePrompt: () -> Unit = {}
 ) {
     val scheme = MaterialTheme.colorScheme
     Surface(
@@ -1282,6 +1399,14 @@ fun BottomInputBar(
             )
 
             AnimatedVisibility(
+                visible = canEnhancePrompt && value.isNotBlank() && !isGenerating,
+                enter = fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.7f),
+                exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.7f)
+            ) {
+                EnhanceButton(enabled = !enhancingPrompt, loading = enhancingPrompt, onClick = onEnhancePrompt)
+            }
+
+            AnimatedVisibility(
                 visible = value.isNotBlank(),
                 enter = fadeIn(tween(150)) + scaleIn(tween(150), initialScale = 0.7f),
                 exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.7f)
@@ -1291,6 +1416,35 @@ fun BottomInputBar(
                     onSend = onSend
                 )
             }
+        }
+    }
+}
+
+// «Улучшить промпт»: тихая кнопка рядом с отправкой, чтобы не спорить с главным действием.
+@Composable
+private fun EnhanceButton(enabled: Boolean, loading: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .background(scheme.surfaceContainerHigh)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        if (loading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
+                color = scheme.primary
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = stringResource(R.string.cd_enhance_prompt),
+                tint = scheme.primary,
+                modifier = Modifier.size(22.dp)
+            )
         }
     }
 }

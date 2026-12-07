@@ -3,17 +3,15 @@ package com.axora.app.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.axora.app.R
-import com.axora.app.data.network.ApiErrors
 import com.axora.app.data.repository.ChatRepository
-import com.axora.app.data.repository.UserFacingException
 import com.axora.app.domain.model.ChatMessage
 import com.axora.app.domain.model.ChatUiState
 import com.axora.app.domain.model.GenerationType
 import com.axora.app.domain.model.ImageFormat
 import com.axora.app.domain.model.ImageModel
+import com.axora.app.domain.model.ImageStyle
+import com.axora.app.domain.model.Persona
 import com.axora.app.domain.model.Role
-import com.axora.app.domain.model.TextModel
-import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -21,8 +19,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,37 +29,35 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import retrofit2.HttpException
 import java.io.File
-import java.net.ConnectException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 
 class ChatViewModel(
     private val repository: ChatRepository,
     private val strings: StringResolver
 ) : ViewModel() {
 
-    // Живой каталог моделей картинок: null, пока запрос к API не завершён (успешно или нет).
-    private val _imageModels = MutableStateFlow<List<ImageModel>?>(null)
+    // Правила «какой текст показать» и «повторять ли» — отдельный класс без состояния.
+    private val errors = GenerationErrorMapper(strings)
 
-    init {
-        viewModelScope.launch {
-            _imageModels.value = repository.fetchImageModels()
-        }
-    }
-
-    /** Модели для селектора: живой список с API, при ошибке — статический каталог. */
-    fun availableImageModels(): List<ImageModel> = _imageModels.value ?: ImageModel.catalog
+    // Живой каталог моделей картинок. Именно StateFlow, а не чтение поля из композиции:
+    // список приходит из сети уже после первого кадра, и селектор должен обновиться сам.
+    private val _imageModels = MutableStateFlow(ImageModel.catalog)
+    val imageModels: StateFlow<List<ImageModel>> = _imageModels.asStateFlow()
 
     private val _uiState = MutableStateFlow(
         ChatUiState(
             imageFormat = repository.getImageFormat(),
+            imageStyle = repository.getImageStyle(),
             imageModel = repository.getImageModel(),
-            textModel = repository.getTextModel()
+            textModel = repository.getTextModel(),
+            personaId = repository.getPersonaId()
         )
     )
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
+
+    // Пока идёт переписывание промпта — на кнопке «Улучшить» крутится прогресс.
+    private val _enhancingPrompt = MutableStateFlow(false)
+    val enhancingPrompt: StateFlow<Boolean> = _enhancingPrompt.asStateFlow()
 
     // Инкремент при каждом успешном завершении генерации — для виброотклика в UI.
     private val _generationCompleted = MutableStateFlow(0L)
@@ -86,7 +82,17 @@ class ChatViewModel(
     private val _historyHasMore = MutableStateFlow(false)
     val historyHasMore: StateFlow<Boolean> = _historyHasMore.asStateFlow()
 
+    // Вложение для следующего текстового промпта (vision). StateFlow: превью в UI
+    // должно обновляться при установке/снятии, в т.ч. после поворота экрана.
+    private val _pendingTextAttachment = MutableStateFlow<File?>(null)
+    val pendingTextAttachment: StateFlow<File?> = _pendingTextAttachment.asStateFlow()
+
     init {
+        viewModelScope.launch {
+            repository.fetchImageModels()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { _imageModels.value = it }
+        }
         loadHistory(GenerationType.IMAGE)
     }
 
@@ -146,6 +152,44 @@ class ChatViewModel(
         if (format == _uiState.value.imageFormat) return
         _uiState.update { it.copy(imageFormat = format) }
         repository.setImageFormat(format)
+    }
+
+    fun setImageStyle(style: ImageStyle) {
+        if (style == _uiState.value.imageStyle) return
+        _uiState.update { it.copy(imageStyle = style) }
+        repository.setImageStyle(style)
+    }
+
+    fun setPersona(id: String) {
+        if (id == _uiState.value.personaId) return
+        _uiState.update { it.copy(personaId = id) }
+        repository.setPersonaId(id)
+    }
+
+    /** Свой системный промпт для персоны «Свой»: применяется со следующего запроса. */
+    fun setCustomSystemPrompt(prompt: String) {
+        repository.setCustomSystemPrompt(prompt)
+    }
+
+    fun customSystemPrompt(): String = repository.getCustomSystemPrompt()
+
+    /**
+     * Переписывает промпт в подробный. Возвращает null, если провайдеры недоступны —
+     * UI в этом случае оставляет исходный текст и показывает подсказку.
+     */
+    suspend fun enhancePrompt(prompt: String): String? {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty() || _enhancingPrompt.value) return null
+        _enhancingPrompt.value = true
+        return try {
+            repository.enhancePrompt(trimmed).takeIf { it.isNotBlank() && it != trimmed }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } finally {
+            _enhancingPrompt.value = false
+        }
     }
 
     fun sendMessage(prompt: String, type: GenerationType = _uiState.value.selectedType) {
@@ -213,7 +257,7 @@ class ChatViewModel(
                 }
                 throw e
             } catch (e: Exception) {
-                val message = errorMessage(e)
+                val message = errors.message(e)
                 if (insertErrorMessage) {
                     repository.insertMessage(
                         ChatMessage(
@@ -238,48 +282,18 @@ class ChatViewModel(
     // повторов с паузой спасают от ручного «Повторить». Перед повтором сбрасываем
     // streamingText: дельты первой попытки могли уйти в UI, иначе текст «отматывается».
     private suspend fun produceWithRetry(produce: suspend () -> ChatMessage): ChatMessage {
-        var lastError: Exception? = null
         repeat(GENERATION_ATTEMPTS - 1) { attempt ->
             try {
                 return produce()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (!isTransient(e)) throw e
-                lastError = e
+                if (!errors.isTransient(e)) throw e
                 _uiState.update { it.copy(streamingText = null) }
                 delay(RETRY_DELAY_MS * (attempt + 1))
             }
         }
         return produce()
-    }
-
-    private fun isTransient(e: Exception): Boolean {
-        if (e is UserFacingException) return false
-        if (e is retrofit2.HttpException) {
-            // Дневная квота neurons (429 + 4006) сама не восстановится за секунды —
-            // повтор только зря задерживает понятное сообщение.
-            if (e.code() == 429) {
-                // peek() читает тело, не расходуя буфер: errorMessage() покажет его же.
-                val body = runCatching {
-                    e.response()?.errorBody()?.source()?.peek()?.use { it.readUtf8(64L * 1024) }
-                }.getOrNull().orEmpty()
-                if (ApiErrors.isDailyNeuronLimit(body)) return false
-            }
-            return e.code() == 429 || e.code() == 502 || e.code() == 503
-        }
-        // Стриминг Groq/Cloudflare кидает IOException("HTTP 502: ...") вместо
-        // HttpException — код вытаскиваем из текста, иначе повторов не будет.
-        if (e is java.io.IOException) {
-            val message = e.message.orEmpty()
-            val code = HTTP_CODE_REGEX.find(message)?.groupValues?.get(1)?.toIntOrNull()
-            if (code != null) {
-                if (code == 429 && ApiErrors.isDailyNeuronLimit(message)) return false
-                return code == 429 || code == 502 || code == 503
-            }
-        }
-        // OCI-код Cloudflare 5028 = модель перегружена, приходит как HTTP-ошибка выше.
-        return e is java.net.SocketTimeoutException || e is java.net.ConnectException
     }
 
     // Снимок истории берётся до вставки сообщения: иначе при смене вкладки
@@ -297,7 +311,17 @@ class ChatViewModel(
             val content = repository.generateTextStreamed(
                 prompt,
                 textHistory,
-                onDelta = { partial -> _uiState.update { it.copy(streamingText = partial) } },
+                // Пишем partial только когда открыта текстовая вкладка: иначе каждый
+                // токен перерисовывал бы чужой экран (сгенерировали текст, ушли в картинки).
+                onDelta = { partial ->
+                    _uiState.update { state ->
+                        if (state.selectedType == GenerationType.TEXT) {
+                            state.copy(streamingText = partial)
+                        } else {
+                            state
+                        }
+                    }
+                },
                 attachedImage = attachedImage
             )
             return ChatMessage(
@@ -370,11 +394,6 @@ class ChatViewModel(
         )
     }
 
-    // Вложение для следующего текстового промпта (vision). StateFlow: превью в UI
-    // должно обновляться при установке/снятии, в т.ч. после поворота экрана.
-    private val _pendingTextAttachment = MutableStateFlow<File?>(null)
-    val pendingTextAttachment: StateFlow<File?> = _pendingTextAttachment.asStateFlow()
-
     fun attachImageForText(file: File) {
         _pendingTextAttachment.value = file
     }
@@ -417,80 +436,9 @@ class ChatViewModel(
         _uiState.update { it.copy(error = null) }
     }
 
-    private fun errorMessage(e: Exception): String {
-        // Текст уже собран (например, «Groq 403 + дневной лимит Cloudflare») — показываем как есть.
-        if (e is UserFacingException) return e.message ?: strings.get(R.string.error_unknown)
-        if (e is UnknownHostException || e is ConnectException) return strings.get(R.string.error_offline)
-        if (e is SocketTimeoutException) return strings.get(R.string.error_timeout)
-        // Прокси отвечает на CONNECT ошибкой — виноват прокси, а не сервис; подсказываем пользователю.
-        if (e.message?.contains("response code for CONNECT", ignoreCase = true) == true) {
-            return strings.get(R.string.error_proxy_connect)
-        }
-        if (e !is HttpException) {
-            val detail = e.message
-            if (detail.isNullOrBlank()) return strings.get(R.string.error_unknown)
-            // Стриминг Groq/Cloudflare отдаёт код в тексте IOException.
-            val code = HTTP_CODE_REGEX.find(detail)?.groupValues?.get(1)?.toIntOrNull()
-            if (code == 429 && ApiErrors.isDailyNeuronLimit(detail)) {
-                return strings.get(R.string.error_cf_daily_limit)
-            }
-            if (code == 401) return strings.get(R.string.error_invalid_key)
-            if (code == 403) {
-                // Cloudflare и Groq отвечают по-разному: CF — JSON с success/errors,
-                // Groq при регион-блоке — plain «Forbidden» либо HTML-заглушка.
-                return if (detail.contains("\"success\"") || detail.contains("\"errors\"")) {
-                    strings.get(R.string.error_cf_forbidden)
-                } else {
-                    strings.get(R.string.error_groq_forbidden)
-                }
-            }
-            return strings.get(R.string.error_unknown_detail, detail)
-        }
-        val body = runCatching { e.response()?.errorBody()?.string() }.getOrNull().orEmpty()
-        // Cloudflare отклоняет промпт/изображение модерацией — объясняем понятным языком.
-        if (body.contains("flagged", ignoreCase = true)) {
-            return strings.get(R.string.error_flagged)
-        }
-        return when {
-            e.code() == 401 -> strings.get(R.string.error_invalid_key)
-            e.code() == 429 && ApiErrors.isDailyNeuronLimit(body) -> strings.get(R.string.error_cf_daily_limit)
-            e.code() == 429 -> strings.get(R.string.error_rate_limited)
-            e.code() == 403 -> strings.get(R.string.error_cf_forbidden)
-            e.code() == 503 -> strings.get(R.string.error_service_unavailable)
-            body.isBlank() -> strings.get(R.string.error_http, e.code())
-            else -> strings.get(R.string.error_http_detail, e.code(), serverMessage(body) ?: body.take(200))
-        }
-    }
-
-    private fun serverMessage(body: String): String? = runCatching {
-        val root = JsonParser.parseString(body).asJsonObject
-        val error = root.get("error")
-        if (error != null && error.isJsonObject) {
-            val message = error.asJsonObject.get("message")
-            val text = message?.takeIf { it.isJsonPrimitive }?.asString
-            if (!text.isNullOrBlank()) return@runCatching text
-        }
-        root.get("message")?.takeIf { it.isJsonPrimitive }?.asString
-            ?.takeIf { it.isNotBlank() }
-            ?.let { return@runCatching it }
-        // Cloudflare: {"errors":[[code,"text"]]} или {"errors":[{"message":"..."}]}
-        val errors = root.get("errors")
-        if (errors != null && errors.isJsonArray) {
-            val first = errors.asJsonArray.firstOrNull() ?: return@runCatching null
-            val text = when {
-                first.isJsonArray -> first.asJsonArray.elementAtOrNull(1)?.takeIf { it.isJsonPrimitive }?.asString
-                first.isJsonObject -> first.asJsonObject.get("message")?.takeIf { it.isJsonPrimitive }?.asString
-                else -> null
-            }
-            if (!text.isNullOrBlank()) return@runCatching text
-        }
-        null
-    }.getOrNull()
-
     companion object {
         const val HISTORY_PAGE = 50
         private const val GENERATION_ATTEMPTS = 3
         private const val RETRY_DELAY_MS = 2000L
-        private val HTTP_CODE_REGEX = Regex("HTTP\\s+(\\d{3})")
     }
 }

@@ -46,6 +46,7 @@ import com.axora.app.R
 import com.axora.app.data.network.GitHubRelease
 import com.axora.app.data.repository.SettingsRepository
 import com.axora.app.data.repository.UpdateManager
+import com.axora.app.di.NetworkModule
 import com.axora.app.ui.settings.SettingsScreen
 import com.axora.app.ui.theme.AxoraTheme
 import com.axora.app.ui.viewmodel.ChatViewModel
@@ -82,7 +83,10 @@ class MainActivity : ComponentActivity() {
         val app = application as AxoraApplication
         lifecycleScope.launch { app.updateManager.autoCheckIfDue(BuildConfig.VERSION_NAME) }
         val settingsViewModel: SettingsViewModel by viewModels {
-            SettingsViewModelFactory(app.settingsRepository, app.mediaStorage, app.updateManager, app.chatDao, app.templateStore)
+            SettingsViewModelFactory(
+                app.settingsRepository, app.mediaStorage, app.updateManager,
+                app.chatDao, app.templateStore, NetworkModule.connectionCheckClient
+            )
         }
         val templateViewModel: TemplateViewModel by viewModels { TemplateViewModelFactory(app.templateStore) }
         // При пересоздании (поворот, смена темы) intent шаринга — тот же самый:
@@ -101,15 +105,9 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Разрешение уведомлений (Android 13+): запрос при первом запуске, чтобы
-        // «генерация готова» работала без похода в настройки системы.
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-        }
-
+        // Разрешение уведомлений (Android 13+) больше не спрашиваем на старте:
+        // системный диалог поверх первого экрана мешал и пользователю, и UI-тестам.
+        // Запрос уходит при первой отправке промпта — там он и нужен (см. onRequestNotifications).
         setContent {
             // Экраны живут в одном Activity: без SaveableStateHolder переход
             // «чат → настройки → назад» терял черновик и позицию прокрутки.
@@ -194,7 +192,8 @@ class MainActivity : ComponentActivity() {
                                 templateViewModel = templateViewModel,
                                 onSettingsClick = { showSettings = true },
                                 onGalleryClick = { showGallery = true },
-                                requestInputFocus = openPromptFromWidget
+                                requestInputFocus = openPromptFromWidget,
+                                onRequestNotifications = ::requestNotificationPermissionOnce
                             )
                         }
                     }
@@ -209,6 +208,22 @@ class MainActivity : ComponentActivity() {
         handleSharedImage(intent, chatViewModel)
     }
 
+    /**
+     * Уведомление «генерация готова» нужно только если пользователь уйдёт из приложения,
+     * поэтому разрешение спрашиваем при первой отправке промпта, а не на старте —
+     * и ровно один раз, иначе отказ возвращался бы диалогом при каждом запуске.
+     */
+    private fun requestNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return
+        val settings = (application as AxoraApplication).settingsRepository
+        if (settings.isNotificationPermissionAsked()) return
+        settings.setNotificationPermissionAsked()
+        notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     // Share target: «Поделиться → Axora» из галереи или браузера.
     private fun handleSharedImage(intent: Intent?, viewModel: ChatViewModel) {
         if (intent?.action != Intent.ACTION_SEND || intent.type?.startsWith("image/") != true) return
@@ -221,11 +236,14 @@ class MainActivity : ComponentActivity() {
 
     private fun showCompletionNotification() {
         val manager = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= 26) {
-            manager.createNotificationChannel(
-                NotificationChannel(NOTIFICATION_CHANNEL_ID, getString(R.string.notification_channel_name), NotificationManager.IMPORTANCE_DEFAULT)
+        // minSdk 26 — канал нужен всегда (проверка версии была бы мёртвым кодом).
+        manager.createNotificationChannel(
+            NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                getString(R.string.notification_channel_name),
+                NotificationManager.IMPORTANCE_DEFAULT
             )
-        }
+        )
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
         ) return

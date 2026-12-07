@@ -64,11 +64,32 @@ class AppSmokeTest {
         composeRule.onAllNodesWithText(
             composeRule.activity.getString(R.string.theme_system)
         ).fetchSemanticsNodes().isNotEmpty().let { exists -> check(exists) }
+        // Текстовая модель выбирается чипом в чате, в настройках остались разделы
+        // «Генерация» и «Резервная копия».
         composeRule.onNodeWithText(
-            composeRule.activity.getString(R.string.text_model_title)
+            composeRule.activity.getString(R.string.auto_save_title)
         ).assertExists()
         composeRule.onNodeWithText(
             composeRule.activity.getString(R.string.backup_section)
+        ).assertExists()
+    }
+
+    @Test
+    fun settingsShowsSupportAuthorRow() {
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithContentDescription(
+                composeRule.activity.getString(R.string.cd_settings)
+            ).fetchSemanticsNodes().isNotEmpty()
+        }
+        dismissWhatsNewIfShown()
+        composeRule.onNodeWithContentDescription(
+            composeRule.activity.getString(R.string.cd_settings)
+        ).performClick()
+
+        // Пункт «Поддержать автора» должен быть на экране (сворачивать не нужно:
+        // проверяем существование узла, а не видимость).
+        composeRule.onNodeWithText(
+            composeRule.activity.getString(R.string.about_support)
         ).assertExists()
     }
 

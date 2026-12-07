@@ -7,6 +7,7 @@ import android.net.Uri
 import com.axora.app.BuildConfig
 import com.axora.app.data.local.dao.ChatDao
 import com.axora.app.data.local.entity.ChatMessageEntity
+import com.axora.app.data.network.ConnectionCheckClient
 import com.axora.app.data.network.GitHubRelease
 import com.axora.app.data.network.ProxyEntry
 import com.axora.app.data.repository.BackupData
@@ -34,6 +35,7 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 
 private const val MAX_BACKUP_BYTES = 50L * 1024 * 1024
+private const val REFRESH_DEBOUNCE_MS = 1_000L
 
 data class SettingsUiState(
     val groqApiKey: String = "",
@@ -56,6 +58,19 @@ data class SettingsUiState(
 
 enum class UpdateStatus { Idle, Checking, UpToDate, Available, Downloading, Ready, Error }
 
+/** Состояние живой проверки ключей провайдера. */
+sealed interface ProviderCheck {
+    data object Idle : ProviderCheck
+    data object Checking : ProviderCheck
+    data class Ok(val latencyMs: Long, val models: Int) : ProviderCheck
+    data object NoKeys : ProviderCheck
+    data object InvalidKey : ProviderCheck
+    data object Forbidden : ProviderCheck
+    data object NotFound : ProviderCheck
+    data object Offline : ProviderCheck
+    data class Failure(val detail: String) : ProviderCheck
+}
+
 data class UpdateUiState(
     val status: UpdateStatus = UpdateStatus.Idle,
     val version: String = "",
@@ -70,10 +85,18 @@ class SettingsViewModel(
     private val mediaStorage: MediaStorage,
     private val updateManager: UpdateManager,
     private val chatDao: ChatDao,
-    private val templateStore: TemplateStore
+    private val templateStore: TemplateStore,
+    private val connectionCheck: ConnectionCheckClient
 ) : ViewModel() {
 
     private val gson = Gson()
+
+    // Результаты «Проверить подключение»: по одному состоянию на провайдера.
+    private val _groqCheck = MutableStateFlow<ProviderCheck>(ProviderCheck.Idle)
+    val groqCheck: StateFlow<ProviderCheck> = _groqCheck.asStateFlow()
+
+    private val _cloudflareCheck = MutableStateFlow<ProviderCheck>(ProviderCheck.Idle)
+    val cloudflareCheck: StateFlow<ProviderCheck> = _cloudflareCheck.asStateFlow()
 
     private val _pendingImport = MutableStateFlow<BackupData?>(null)
     val pendingImport: StateFlow<BackupData?> = _pendingImport.asStateFlow()
@@ -85,7 +108,15 @@ class SettingsViewModel(
         refresh()
     }
 
+    // ViewModel создаётся вместе с Activity (тема читается сразу), а экран настроек
+    // зовёт refresh() при каждом открытии. Без этого флага первый показ делал бы
+    // двойной поход в БД за статистикой и размером медиа.
+    @Volatile private var lastRefreshAt = 0L
+
     fun refresh() {
+        val now = System.currentTimeMillis()
+        if (now - lastRefreshAt < REFRESH_DEBOUNCE_MS) return
+        lastRefreshAt = now
         _uiState.update {
             it.copy(
                 groqApiKey = settings.getGroqApiKey(),
@@ -145,6 +176,52 @@ class SettingsViewModel(
     fun setGroqApiKey(key: String) {
         settings.setGroqApiKey(key)
         _uiState.update { it.copy(groqApiKey = key.trim()) }
+        // Ключ поменялся — прошлый результат проверки больше не про него.
+        _groqCheck.value = ProviderCheck.Idle
+    }
+
+    /**
+     * Проверка ключей в один тап. Сеть и разбор ошибок — в ConnectionCheckClient,
+     * здесь только состояние для UI и перевод в понятный текст.
+     *
+     * Проверяем именно переданные значения (черновик из поля), а не сохранённые:
+     * ключ сохраняется при закрытии экрана, и раньше кнопка «Проверить» отвечала
+     * «Сначала введите ключи» сразу после ввода.
+     */
+    fun checkGroq(apiKey: String = settings.getGroqApiKey()) {
+        if (_groqCheck.value == ProviderCheck.Checking) return
+        _groqCheck.value = ProviderCheck.Checking
+        viewModelScope.launch {
+            _groqCheck.value = when (val result = connectionCheck.checkGroq(apiKey)) {
+                is ConnectionCheckClient.Result.Ok -> ProviderCheck.Ok(result.latencyMs, result.models)
+                ConnectionCheckClient.Result.NoKeys -> ProviderCheck.NoKeys
+                ConnectionCheckClient.Result.InvalidKey -> ProviderCheck.InvalidKey
+                ConnectionCheckClient.Result.Forbidden -> ProviderCheck.Forbidden
+                ConnectionCheckClient.Result.NotFound -> ProviderCheck.NotFound
+                ConnectionCheckClient.Result.Offline -> ProviderCheck.Offline
+                is ConnectionCheckClient.Result.Failure -> ProviderCheck.Failure(result.detail)
+            }
+        }
+    }
+
+    fun checkCloudflare(
+        accountId: String = settings.getCfAccountId(),
+        token: String = settings.getCfApiToken()
+    ) {
+        if (_cloudflareCheck.value == ProviderCheck.Checking) return
+        _cloudflareCheck.value = ProviderCheck.Checking
+        viewModelScope.launch {
+            val result = connectionCheck.checkCloudflare(accountId, token)
+            _cloudflareCheck.value = when (result) {
+                is ConnectionCheckClient.Result.Ok -> ProviderCheck.Ok(result.latencyMs, result.models)
+                ConnectionCheckClient.Result.NoKeys -> ProviderCheck.NoKeys
+                ConnectionCheckClient.Result.InvalidKey -> ProviderCheck.InvalidKey
+                ConnectionCheckClient.Result.Forbidden -> ProviderCheck.Forbidden
+                ConnectionCheckClient.Result.NotFound -> ProviderCheck.NotFound
+                ConnectionCheckClient.Result.Offline -> ProviderCheck.Offline
+                is ConnectionCheckClient.Result.Failure -> ProviderCheck.Failure(result.detail)
+            }
+        }
     }
 
     fun setCfAccountId(id: String) {

@@ -24,7 +24,6 @@
     <string name="day_yesterday">Yesterday</string>
     <string name="cd_send">Send</string>
     <string name="cd_mic">Voice input</string>
-    <string name="generating">Generating…</string>
 
     <!-- Top bar -->
     <string name="cd_clear_chat">Clear chat</string>
@@ -167,15 +166,9 @@
     <string name="theme_dynamic_title">Colors from wallpaper</string>
     <string name="theme_dynamic_subtitle">Material You: theme follows system colors (Android 12+)</string>
     <string name="theme_amoled_title">Black (AMOLED)</string>
-    <string name="theme_amoled_subtitle">True black background — saves battery on OLED screens</string>
     <string name="theme_system">Follow system</string>
     <string name="theme_light">Light</string>
     <string name="theme_dark">Dark</string>
-    <string name="text_model_title">Text model</string>
-    <string name="text_model_gpt120">GPT-OSS 120B</string>
-    <string name="text_model_gpt120_desc">Smartest, default</string>
-    <string name="text_model_gpt20">GPT-OSS 20B</string>
-    <string name="text_model_gpt20_desc">Much faster, simpler answers</string>
     <string name="whats_new_title">What\'s new — %1$s</string>
     <string name="templates_section">Prompt templates</string>
     <string name="templates_title">Templates</string>
@@ -321,4 +314,49 @@
     <string name="voice_err_speech_timeout">No speech detected</string>
     <string name="voice_err_generic">Speech recognition error: %1$d</string>
     <string name="voice_err_start">Could not start recognition: %1$s</string>
+    <!-- Personas -->
+    <string name="picker_persona">Persona</string>
+    <string name="persona_dialog_title">Assistant persona</string>
+    <string name="persona_custom_label">System prompt</string>
+    <string name="persona_custom_hint">For example: you are a strict code reviewer, answer briefly and to the point</string>
+    <string name="persona_assistant">General</string>
+    <string name="persona_assistant_desc">Answers anything, straight to the point</string>
+    <string name="persona_translator">Translator</string>
+    <string name="persona_translator_desc">Translates while keeping tone and formatting</string>
+    <string name="persona_editor">Editor</string>
+    <string name="persona_editor_desc">Fixes grammar and style, explains the changes</string>
+    <string name="persona_coder">Developer</string>
+    <string name="persona_coder_desc">Writes code and explains the decisions</string>
+    <string name="persona_teacher">Teacher</string>
+    <string name="persona_teacher_desc">Explains step by step with examples</string>
+    <string name="persona_critic">Critic</string>
+    <string name="persona_critic_desc">Finds weak spots and risks</string>
+    <string name="persona_custom">Custom prompt</string>
+    <string name="persona_custom_desc">Define the behaviour yourself</string>
+
+    <!-- Image styles -->
+    <string name="picker_style">Style</string>
+    <string name="style_none">No style</string>
+    <string name="style_photo">Photo</string>
+    <string name="style_anime">Anime</string>
+    <string name="style_render">3D</string>
+    <string name="style_watercolor">Watercolor</string>
+    <string name="style_cyberpunk">Cyberpunk</string>
+    <string name="style_minimal">Minimal</string>
+
+    <!-- Prompt enhancement -->
+    <string name="cd_enhance_prompt">Improve prompt</string>
+    <string name="prompt_enhanced">Prompt improved</string>
+    <string name="prompt_enhance_failed">Couldn\'t improve the prompt — check your keys in settings</string>
+    <string name="undo">Undo</string>
+
+    <!-- Connection check -->
+    <string name="provider_check">Check</string>
+    <string name="provider_check_ok">Works · %1$d ms</string>
+    <string name="provider_check_invalid_key">The key is invalid or revoked</string>
+    <string name="provider_check_forbidden">Access denied (403)</string>
+    <string name="provider_check_not_found">Account ID not found</string>
+    <string name="provider_check_no_keys">Enter your keys first</string>
+    <string name="provider_check_network">No network</string>
+    <string name="provider_check_unknown">Error: %1$s</string>
 </resources>

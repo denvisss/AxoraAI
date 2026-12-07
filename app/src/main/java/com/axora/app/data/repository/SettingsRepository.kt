@@ -8,6 +8,8 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.axora.app.domain.model.ImageFormat
 import com.axora.app.domain.model.ImageModel
+import com.axora.app.domain.model.ImageStyle
+import com.axora.app.domain.model.Persona
 import com.axora.app.domain.model.ProxyConfig
 import com.axora.app.domain.model.TextModel
 import java.util.Locale
@@ -132,6 +134,32 @@ class SettingsRepository(private val context: Context) {
         appPrefs.edit { putString(KEY_IMAGE_FORMAT, format.name) }
     }
 
+    // Художественный стиль: неизвестное имя из старой версии тихо сбрасывается в NONE.
+    fun getImageStyle(): ImageStyle = ImageStyle.byName(appPrefs.getString(KEY_IMAGE_STYLE, null))
+
+    fun setImageStyle(style: ImageStyle) {
+        appPrefs.edit { putString(KEY_IMAGE_STYLE, style.name) }
+    }
+
+    // Характер ассистента: id персоны + свой системный промпт для варианта «Свой».
+    fun getPersonaId(): String {
+        val saved = appPrefs.getString(KEY_PERSONA, null)
+        return if (Persona.byId(saved) != null) saved!! else Persona.DEFAULT_ID
+    }
+
+    fun setPersonaId(id: String) {
+        appPrefs.edit { putString(KEY_PERSONA, id) }
+    }
+
+    fun getCustomSystemPrompt(): String = appPrefs.getString(KEY_CUSTOM_PROMPT, null).orEmpty()
+
+    fun setCustomSystemPrompt(prompt: String) {
+        appPrefs.edit { putString(KEY_CUSTOM_PROMPT, prompt.trim()) }
+    }
+
+    /** Готовый системный промпт для запроса — учитывает выбранную персону и свой текст. */
+    fun getSystemPrompt(): String = Persona.systemPromptFor(getPersonaId(), getCustomSystemPrompt())
+
     fun getAppLanguage(): String =
         appPrefs.getString(KEY_APP_LANGUAGE, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_LANGUAGE
 
@@ -156,6 +184,14 @@ class SettingsRepository(private val context: Context) {
 
     fun setLastWhatsNewVersionCode(code: Int) {
         appPrefs.edit { putInt(KEY_WHATS_NEW_SHOWN, code) }
+    }
+
+    // Разрешение на уведомления спрашиваем один раз: повторный запрос при каждом запуске
+    // после отказа раздражает и всё равно ничего не меняет.
+    fun isNotificationPermissionAsked(): Boolean = appPrefs.getBoolean(KEY_NOTIF_ASKED, false)
+
+    fun setNotificationPermissionAsked() {
+        appPrefs.edit { putBoolean(KEY_NOTIF_ASKED, true) }
     }
 
     fun getProxy(): ProxyConfig? {
@@ -206,10 +242,14 @@ class SettingsRepository(private val context: Context) {
         private const val KEY_DYNAMIC_COLOR = "dynamic_color"
         private const val KEY_AMOLED = "amoled"
         private const val KEY_IMAGE_FORMAT = "image_format"
+        private const val KEY_IMAGE_STYLE = "image_style"
+        private const val KEY_PERSONA = "persona_id"
+        private const val KEY_CUSTOM_PROMPT = "custom_system_prompt"
         private const val KEY_APP_LANGUAGE = "app_language"
         private const val KEY_LAST_UPDATE_CHECK = "last_update_check"
         private const val KEY_AVAILABLE_UPDATE_TAG = "available_update_tag"
         private const val KEY_WHATS_NEW_SHOWN = "whats_new_shown_code"
+        private const val KEY_NOTIF_ASKED = "notif_permission_asked"
         private const val KEY_PROXY_ENABLED = "proxy_enabled"
         private const val KEY_PROXY_SCHEME = "proxy_scheme"
         private const val KEY_PROXY_HOST = "proxy_host"
@@ -217,17 +257,30 @@ class SettingsRepository(private val context: Context) {
         private const val KEY_TEXT_MODEL = "groq_text_model"
         private const val KEY_IMAGE_MODEL = "cf_image_model"
 
-        const val TEXT_MODEL_GPT_120B = "openai/gpt-oss-120b"
-        const val TEXT_MODEL_GPT_20B = "openai/gpt-oss-20b"
-        const val TEXT_MODEL_QWEN_27B = "qwen/qwen3.8-27b"
-        const val DEFAULT_TEXT_MODEL = TEXT_MODEL_GPT_120B
+        // Идентификаторы и дефолт живут в TextModel: один источник правды для Groq и Workers AI.
+        val DEFAULT_TEXT_MODEL = TextModel.DEFAULT.id
+        val TEXT_MODEL_GPT_120B = TextModel.DEFAULT.id
+        val TEXT_MODEL_GPT_20B = TextModel.catalog[1].id
+        val TEXT_MODEL_QWEN_27B = TextModel.catalog[2].id
+
+        fun getLanguage(context: Context): String =
+            context.getSharedPreferences(APP_PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_APP_LANGUAGE, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_LANGUAGE
 
         fun wrapLocale(context: Context): Context {
-            val language = context.getSharedPreferences(APP_PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_APP_LANGUAGE, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_LANGUAGE
             val configuration = Configuration(context.resources.configuration)
-            configuration.setLocale(Locale(language))
+            configuration.setLocale(Locale.forLanguageTag(getLanguage(context)))
             return context.createConfigurationContext(configuration)
+        }
+
+        // createConfigurationContext дорогой (новый Resources), а строки запрашиваются
+        // постоянно — держим по одному контексту на язык. Кэшируется applicationContext,
+        // поэтому утечки Activity здесь нет.
+        private val localeContexts = java.util.concurrent.ConcurrentHashMap<String, Context>()
+
+        fun cachedLocale(context: Context): Context {
+            val appContext = context.applicationContext ?: context
+            return localeContexts.getOrPut(getLanguage(appContext)) { wrapLocale(appContext) }
         }
     }
 }

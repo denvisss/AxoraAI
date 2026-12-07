@@ -24,7 +24,6 @@
     <string name="day_yesterday">Вчера</string>
     <string name="cd_send">Отправить</string>
     <string name="cd_mic">Голосовой ввод</string>
-    <string name="generating">Генерация…</string>
 
     <!-- Top bar -->
     <string name="cd_clear_chat">Очистить чат</string>
@@ -167,15 +166,9 @@
     <string name="theme_dynamic_title">Цвета из обоев</string>
     <string name="theme_dynamic_subtitle">Material You: тема подстраивается под системные цвета (Android 12+)</string>
     <string name="theme_amoled_title">Чёрная (AMOLED)</string>
-    <string name="theme_amoled_subtitle">Чистый чёрный фон — экономит заряд на OLED-экранах</string>
     <string name="theme_system">Как в системе</string>
     <string name="theme_light">Светлая</string>
     <string name="theme_dark">Тёмная</string>
-    <string name="text_model_title">Текстовая модель</string>
-    <string name="text_model_gpt120">GPT-OSS 120B</string>
-    <string name="text_model_gpt120_desc">Самая умная, по умолчанию</string>
-    <string name="text_model_gpt20">GPT-OSS 20B</string>
-    <string name="text_model_gpt20_desc">Заметно быстрее, ответы проще</string>
     <string name="whats_new_title">Что нового — %1$s</string>
     <string name="templates_section">Шаблоны промптов</string>
     <string name="templates_title">Шаблоны</string>
@@ -321,4 +314,49 @@
     <string name="voice_err_speech_timeout">Речь не обнаружена</string>
     <string name="voice_err_generic">Ошибка распознавания речи: %1$d</string>
     <string name="voice_err_start">Не удалось запустить распознавание: %1$s</string>
+    <!-- Personas -->
+    <string name="picker_persona">Персона</string>
+    <string name="persona_dialog_title">Характер ассистента</string>
+    <string name="persona_custom_label">Системный промпт</string>
+    <string name="persona_custom_hint">Например: ты строгий ревьюер кода, отвечай коротко и по делу</string>
+    <string name="persona_assistant">Универсальный</string>
+    <string name="persona_assistant_desc">Отвечает по делу на любые вопросы</string>
+    <string name="persona_translator">Переводчик</string>
+    <string name="persona_translator_desc">Переводит текст, сохраняя тон и формат</string>
+    <string name="persona_editor">Редактор</string>
+    <string name="persona_editor_desc">Правит грамматику и стиль, объясняет правки</string>
+    <string name="persona_coder">Программист</string>
+    <string name="persona_coder_desc">Пишет код и объясняет решения</string>
+    <string name="persona_teacher">Учитель</string>
+    <string name="persona_teacher_desc">Объясняет по шагам с примерами</string>
+    <string name="persona_critic">Критик</string>
+    <string name="persona_critic_desc">Ищет слабые места и риски</string>
+    <string name="persona_custom">Свой промпт</string>
+    <string name="persona_custom_desc">Задать характер вручную</string>
+
+    <!-- Image styles -->
+    <string name="picker_style">Стиль</string>
+    <string name="style_none">Без стиля</string>
+    <string name="style_photo">Фото</string>
+    <string name="style_anime">Аниме</string>
+    <string name="style_render">3D</string>
+    <string name="style_watercolor">Акварель</string>
+    <string name="style_cyberpunk">Киберпанк</string>
+    <string name="style_minimal">Минимализм</string>
+
+    <!-- Prompt enhancement -->
+    <string name="cd_enhance_prompt">Улучшить промпт</string>
+    <string name="prompt_enhanced">Промпт улучшен</string>
+    <string name="prompt_enhance_failed">Не удалось улучшить промпт — проверьте ключи в настройках</string>
+    <string name="undo">Отменить</string>
+
+    <!-- Connection check -->
+    <string name="provider_check">Проверить</string>
+    <string name="provider_check_ok">Работает · %1$d мс</string>
+    <string name="provider_check_invalid_key">Ключ неверный или отозван</string>
+    <string name="provider_check_forbidden">Доступ запрещён (403)</string>
+    <string name="provider_check_not_found">Account ID не найден</string>
+    <string name="provider_check_no_keys">Сначала введите ключи</string>
+    <string name="provider_check_network">Нет сети</string>
+    <string name="provider_check_unknown">Ошибка: %1$s</string>
 </resources>

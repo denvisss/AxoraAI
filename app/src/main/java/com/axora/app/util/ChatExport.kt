@@ -48,6 +48,9 @@ object ChatExport {
     // отправляем файлом, иначе TransactionTooLargeException валит приложение.
     private const val INLINE_TEXT_LIMIT = 80_000
 
+    // Сколько иллюстраций максимум кладём в PDF (остальные — текстовые маркеры).
+    private const val MAX_PDF_IMAGES = 40
+
     fun share(context: Context, body: String) {
         if (body.length > INLINE_TEXT_LIMIT) {
             shareTextFile(context, body, "text/plain", "axora_chat", "txt")
@@ -150,6 +153,10 @@ object ChatExport {
         var page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create())
         var canvas = page.canvas
         var y = margin
+        // Декодирование картинок — самая дорогая часть: на длинной переписке десятки
+        // Bitmap подряд дают OOM. Ограничиваем число иллюстраций, остальные остаются
+        // текстовыми маркерами с промптом.
+        var imagesDrawn = 0
 
         fun finishPage() {
             doc.finishPage(page)
@@ -202,10 +209,11 @@ object ChatExport {
                     }
                 )
                 drawLines("$marker: ${message.originalPrompt ?: message.text}", bodyPaint, 13f)
-                if (message.isImageMessage()) {
+                if (message.isImageMessage() && imagesDrawn < MAX_PDF_IMAGES) {
                     message.imageUrl?.let { path ->
                         val bitmap = decodeScaled(path)
                         if (bitmap != null) {
+                            imagesDrawn++
                             val maxImageWidth = contentWidth * 0.6f
                             val scale = minOf(1f, maxImageWidth / bitmap.width)
                             val targetW = bitmap.width * scale
@@ -238,7 +246,7 @@ object ChatExport {
         }
     }
 
-    private fun decodeScaled(path: String, maxSide: Int = 512): Bitmap? = runCatching {
+    private fun decodeScaled(path: String, maxSide: Int = 400): Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null

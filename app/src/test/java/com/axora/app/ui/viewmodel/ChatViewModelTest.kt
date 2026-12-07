@@ -5,6 +5,8 @@ import com.axora.app.data.repository.ChatRepository
 import com.axora.app.domain.model.ChatMessage
 import com.axora.app.domain.model.GenerationType
 import com.axora.app.domain.model.ImageFormat
+import com.axora.app.domain.model.ImageStyle
+import com.axora.app.domain.model.Persona
 import com.axora.app.domain.model.Role
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -98,6 +100,31 @@ class ChatViewModelTest {
         override fun setImageFormat(format: ImageFormat) {
             this.format = format
         }
+
+        var style = ImageStyle.DEFAULT
+        var persona = Persona.DEFAULT_ID
+
+        override fun getImageStyle(): ImageStyle = style
+
+        override fun setImageStyle(style: ImageStyle) {
+            this.style = style
+        }
+
+        override fun getPersonaId(): String = persona
+
+        override fun setPersonaId(id: String) {
+            persona = id
+        }
+
+        var customPrompt = ""
+
+        override fun getCustomSystemPrompt(): String = customPrompt
+
+        override fun setCustomSystemPrompt(prompt: String) {
+            customPrompt = prompt
+        }
+
+        override suspend fun enhancePrompt(prompt: String): String = "enhanced: $prompt"
 
         override fun getImageModel(): String = ""
 

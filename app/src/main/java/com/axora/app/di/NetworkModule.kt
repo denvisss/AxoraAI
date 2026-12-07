@@ -1,7 +1,9 @@
 package com.axora.app.di
 
 import com.axora.app.BuildConfig
+import com.axora.app.data.network.ChatStream
 import com.axora.app.data.network.CloudflareApiService
+import com.axora.app.data.network.ConnectionCheckClient
 import com.axora.app.data.network.GitHubApiService
 import com.axora.app.data.network.ModelCatalogClient
 import com.axora.app.data.network.ProxyListClient
@@ -9,19 +11,12 @@ import com.axora.app.data.network.TextApiService
 import com.axora.app.data.network.TranslationClient
 import com.axora.app.domain.model.ProxyConfig
 import com.google.gson.Gson
-import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.io.IOException
@@ -93,75 +88,15 @@ object NetworkModule {
             System.currentTimeMillis() - started
         }
 
-    // SSE-стрим Groq: enqueue + suspendCancellableCoroutine, отмена корутины рвёт HTTP-вызов.
+    // SSE-стрим Groq: разбор и отмена — в ChatStream (общий с Workers AI).
     suspend fun streamGroqChat(requestJson: String, apiKey: String, onDelta: (String) -> Unit): String =
-        suspendCancellableCoroutine { continuation ->
-            val request = Request.Builder()
-                .url(GROQ_STREAM_URL)
-                .header("Authorization", "Bearer $apiKey")
-                .header("Accept", "text/event-stream")
-                .post(
-                    requestJson.toRequestBody("application/json".toMediaType())
-                )
-                .build()
-            val call = baseClient.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : okhttp3.Callback {
-                override fun onFailure(call: okhttp3.Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(e)
-                }
-
-                override fun onResponse(call: okhttp3.Call, response: Response) {
-                    response.use { resp ->
-                        try {
-                            val body = resp.body ?: throw IOException("Empty response body")
-                            if (!resp.isSuccessful) {
-                                // Тело сохраняем и при неудачном разборе — иначе причина 400 теряется.
-                                val raw = body.string()
-                                // Код всегда в начале сообщения: ChatViewModel по нему решает,
-                                // повторять ли запрос (429/502/503).
-                                val detail = extractGroqError(raw) ?: raw.take(300)
-                                throw IOException("HTTP ${resp.code}: $detail")
-                            }
-                            val full = StringBuilder()
-                            val source = body.source()
-                            while (true) {
-                                val line = source.readUtf8Line() ?: break
-                                if (!line.startsWith("data:")) continue
-                                val payload = line.substring(5).trim()
-                                if (payload == "[DONE]") break
-                                val delta = parseStreamDelta(payload)
-                                if (delta.isNotEmpty()) {
-                                    full.append(delta)
-                                    onDelta(full.toString())
-                                }
-                            }
-                            if (continuation.isActive) continuation.resume(full.toString())
-                        } catch (t: Throwable) {
-                            if (continuation.isActive) {
-                                continuation.resumeWithException(t as? IOException ?: IOException(t.message, t))
-                            }
-                        }
-                    }
-                }
-            })
-        }
-
-    private fun parseStreamDelta(payload: String): String = runCatching {
-        val root = gson.fromJson(payload, JsonObject::class.java)
-        val choices = root.getAsJsonArray("choices") ?: return ""
-        val first = choices.firstOrNull() as? JsonObject ?: return ""
-        first.getAsJsonObject("delta")
-            ?.get("content")
-            ?.takeIf { it.isJsonPrimitive }
-            ?.asString
-            .orEmpty()
-    }.getOrDefault("")
-
-    private fun extractGroqError(body: String): String? = runCatching {
-        val root = gson.fromJson(body, JsonObject::class.java)
-        root.getAsJsonObject("error")?.get("message")?.takeIf { it.isJsonPrimitive }?.asString
-    }.getOrNull()
+        ChatStream.stream(
+            client = baseClient,
+            url = GROQ_STREAM_URL,
+            authorization = "Bearer $apiKey",
+            requestJson = requestJson,
+            onDelta = onDelta
+        )
 
     private val cloudflareRetrofit: Retrofit by lazy {
         Retrofit.Builder()
@@ -200,6 +135,8 @@ object NetworkModule {
     val translationClient: TranslationClient by lazy { TranslationClient(baseClient, gson) }
 
     val modelCatalogClient: ModelCatalogClient by lazy { ModelCatalogClient(baseClient, gson) }
+
+    val connectionCheckClient: ConnectionCheckClient by lazy { ConnectionCheckClient(baseClient, gson) }
 
     val gitHubApiService: GitHubApiService by lazy {
         gitHubRetrofit.create(GitHubApiService::class.java)

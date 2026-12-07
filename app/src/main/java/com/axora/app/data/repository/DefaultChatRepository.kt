@@ -8,13 +8,16 @@ import android.graphics.BitmapFactory
 import android.os.Build
 import android.util.Base64
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.scale
 import com.axora.app.R
 import com.axora.app.data.local.dao.ChatDao
 import com.axora.app.data.local.entity.ChatMessageEntity
 import com.axora.app.data.network.ApiErrors
 import com.axora.app.data.network.ImageUrl
 import com.axora.app.data.network.ChatMessageRequest
+import com.axora.app.data.network.ChatStream
 import com.axora.app.data.network.CloudflareApiService
+import com.axora.app.data.network.ImageRequestFactory
 import com.axora.app.data.network.ImageResponseDecoder
 import com.axora.app.data.network.Message
 import com.axora.app.data.network.MessagePart
@@ -25,29 +28,26 @@ import com.axora.app.domain.model.ChatMessage
 import com.axora.app.domain.model.GenerationType
 import com.axora.app.domain.model.ImageFormat
 import com.axora.app.domain.model.ImageModel
+import com.axora.app.domain.model.ImageStyle
 import com.axora.app.domain.model.Role
+import com.axora.app.domain.model.TextModel
 import com.axora.app.util.ImageSpec
+import com.axora.app.util.PromptCleaner
 import com.axora.app.util.SaveImageUtil
 import com.google.gson.Gson
+import com.google.gson.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
 import okhttp3.Request
 import okhttp3.RequestBody
-import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import retrofit2.HttpException
-import com.google.gson.JsonObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlin.random.Random
 
 class DefaultChatRepository(
@@ -59,8 +59,8 @@ class DefaultChatRepository(
     private val context: Context
 ) : ChatRepository {
 
-    private val stringsContext: Context
-        get() = SettingsRepository.wrapLocale(context)
+    // Обёртка под язык кэшируется: строки запрашиваются на каждую ошибку и подпись.
+    private val stringsContext: Context by lazy { SettingsRepository.cachedLocale(context) }
 
     private val gson = Gson()
 
@@ -109,6 +109,18 @@ class DefaultChatRepository(
 
     override fun setImageFormat(format: ImageFormat) = settings.setImageFormat(format)
 
+    override fun getImageStyle(): ImageStyle = settings.getImageStyle()
+
+    override fun setImageStyle(style: ImageStyle) = settings.setImageStyle(style)
+
+    override fun getPersonaId(): String = settings.getPersonaId()
+
+    override fun setPersonaId(id: String) = settings.setPersonaId(id)
+
+    override fun getCustomSystemPrompt(): String = settings.getCustomSystemPrompt()
+
+    override fun setCustomSystemPrompt(prompt: String) = settings.setCustomSystemPrompt(prompt)
+
     override fun getImageModel(): String = settings.getImageModel()
 
     override fun setImageModel(modelId: String) = settings.setImageModel(modelId)
@@ -152,18 +164,16 @@ class DefaultChatRepository(
 
         val input = downscaleForEdit(source, bounds)
         try {
-            val body = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("prompt", instruction)
-                .addFormDataPart(
-                    "input_image_0",
-                    input.name,
-                    input.asRequestBody("image/jpeg".toMediaType())
-                )
-                .addFormDataPart("width", width.toString())
-                .addFormDataPart("height", height.toString())
-                .addFormDataPart("seed", Random.nextInt(0, Int.MAX_VALUE).toString())
-                .build()
+            val body = ImageRequestFactory.editBody(
+                prompt = instruction,
+                input = input,
+                inputFileName = input.name,
+                outputWidth = width,
+                outputHeight = height,
+                seed = Random.nextInt(0, Int.MAX_VALUE)
+            )
+            // Модель без input_image_0 молча вернула бы новую картинку вместо правки,
+            // поэтому явно уходим на модель с поддержкой референса.
             val editModelId = resolveImageModelId(imageModel)
                 .takeIf { ImageModel.supportsEditing(it) } ?: ImageModel.EDIT_DEFAULT.id
             saveDecodedImage(runImageRequest(account, editModelId, token, body))
@@ -206,16 +216,16 @@ class DefaultChatRepository(
         if (apiKey == null || System.currentTimeMillis() < groqBlockedUntilMs) {
             return generateTextOnCloudflare(prompt, history, null, onDelta)
         }
-        val model = settings.getTextModel()
+        val model = TextModel.byId(settings.getTextModel()) ?: TextModel.DEFAULT
         val messages = buildTextMessages(prompt, history, attachedImage)
         val body = gson.toJson(
             ChatMessageRequest(
-                model = model,
+                model = model.id,
                 messages = messages,
                 temperature = 0.7,
                 max_tokens = TEXT_MAX_TOKENS,
                 stream = true,
-                reasoning_effort = if (model.contains("gpt-oss")) "low" else null
+                reasoning_effort = model.reasoningEffort
             )
         )
         var emitted = false
@@ -286,7 +296,11 @@ class DefaultChatRepository(
         attachedImage: File?,
         onDelta: (String) -> Unit
     ): String {
-        val model = if (attachedImage != null) CF_VISION_MODEL else cloudflareTextModel(settings.getTextModel())
+        val model = if (attachedImage != null) {
+            TextModel.CLOUDFLARE_VISION_ID
+        } else {
+            TextModel.cloudflareIdFor(settings.getTextModel())
+        }
         val messages = buildTextMessages(prompt, history, attachedImage)
         val body = gson.toJson(
             ChatMessageRequest(
@@ -295,7 +309,10 @@ class DefaultChatRepository(
                 temperature = 0.7,
                 max_tokens = TEXT_MAX_TOKENS,
                 stream = true,
-                reasoning_effort = if (model.contains("gpt-oss")) "low" else null
+                // Workers AI принимает только low/medium/xhigh: «none» у Groq-моделей
+                // здесь недопустим и роняет запрос. Без явного low Qwen уходит в
+                // reasoning-режим (xhigh по умолчанию) — для чата это лишняя задержка.
+                reasoning_effort = if (model.contains("gpt-oss") || model.contains("qwen")) "low" else null
             )
         )
         val url = "https://api.cloudflare.com/client/v4/accounts/$account/ai/v1/chat/completions"
@@ -305,66 +322,18 @@ class DefaultChatRepository(
     }
 
     private suspend fun streamOpenAiChat(url: String, auth: String, requestJson: String, onDelta: (String) -> Unit): String =
-        suspendCancellableCoroutine { continuation ->
-            val request = Request.Builder()
-                .url(url)
-                .header("Authorization", auth)
-                .header("Accept", "text/event-stream")
-                .post(requestJson.toRequestBody("application/json".toMediaType()))
-                .build()
-            val call = NetworkModule.httpClient.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : okhttp3.Callback {
-                override fun onFailure(call: okhttp3.Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(e)
-                }
-
-                override fun onResponse(call: okhttp3.Call, response: Response) {
-                    response.use { resp ->
-                        try {
-                            val body = resp.body ?: throw IOException("Empty response body")
-                            if (!resp.isSuccessful) {
-                                val raw = body.string()
-                                throw IOException("HTTP ${resp.code}: ${raw.take(300)}")
-                            }
-                            val full = StringBuilder()
-                            val source = body.source()
-                            while (true) {
-                                val line = source.readUtf8Line() ?: break
-                                if (!line.startsWith("data:")) continue
-                                val payload = line.substring(5).trim()
-                                if (payload == "[DONE]") break
-                                val delta = parseSseDelta(payload)
-                                if (delta.isNotEmpty()) {
-                                    full.append(delta)
-                                    onDelta(full.toString())
-                                }
-                            }
-                            if (continuation.isActive) continuation.resume(full.toString())
-                        } catch (t: Throwable) {
-                            if (continuation.isActive) {
-                                continuation.resumeWithException(t as? IOException ?: IOException(t.message, t))
-                            }
-                        }
-                    }
-                }
-            })
-        }
-
-    private fun parseSseDelta(payload: String): String = runCatching {
-        val root = gson.fromJson(payload, JsonObject::class.java)
-        val choices = root.getAsJsonArray("choices") ?: return ""
-        val first = choices.firstOrNull() as? JsonObject ?: return ""
-        first.getAsJsonObject("delta")
-            ?.get("content")
-            ?.takeIf { it.isJsonPrimitive }
-            ?.asString
-            .orEmpty()
-    }.getOrDefault("")
+        ChatStream.stream(
+            client = NetworkModule.httpClient,
+            url = url,
+            authorization = auth,
+            requestJson = requestJson,
+            onDelta = onDelta
+        )
 
     private suspend fun buildTextMessages(prompt: String, history: List<ChatMessage>, attachedImage: File? = null): List<Message> =
         buildList {
-            add(Message(role = "system", content = TEXT_SYSTEM_PROMPT))
+            // Характер ассистента выбирается пользователем (персоны/свой промпт), а не зашит в код.
+            add(Message(role = "system", content = settings.getSystemPrompt()))
             // При «Повторить»/регенерации исходный запрос уже в истории — не дублируем его в конце.
             val context = history.dropLastWhile { it.isUser() && (it.textContent ?: it.text) == prompt }
             context.takeLast(TEXT_CONTEXT_MESSAGES).forEach { message ->
@@ -404,17 +373,90 @@ class DefaultChatRepository(
         if (!settings.isAutoTranslateEnabled()) text
         else translationClient.translateToEnglish(text, settings.getGroqApiKey())
 
+    /**
+     * «Улучшить промпт»: короткая идея → подробный английский промпт для генератора.
+     *
+     * Сначала пробуем Groq (быстро и без расхода neurons на картинки), при отказе —
+     * Cloudflare. Если оба недоступны, вызывающий код просто оставляет исходный текст.
+     */
+    override suspend fun enhancePrompt(prompt: String): String {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) return trimmed
+        val messages = listOf(
+            Message(role = "system", content = ENHANCE_SYSTEM_PROMPT),
+            Message(role = "user", content = trimmed)
+        )
+        val groqKey = settings.getGroqApiKey().takeIf { it.isNotBlank() }
+        val groqResult = if (groqKey != null && System.currentTimeMillis() >= groqBlockedUntilMs) {
+            val body = gson.toJson(
+                ChatMessageRequest(
+                    model = TextModel.DEFAULT.id,
+                    messages = messages,
+                    temperature = 0.7,
+                    max_tokens = ENHANCE_MAX_TOKENS,
+                    reasoning_effort = "low"
+                )
+            )
+            runCatching { requestChatCompletion(GROQ_CHAT_URL, "Bearer $groqKey", body) }.getOrNull()
+        } else {
+            null
+        }
+        val content = groqResult?.takeIf { it.isNotBlank() } ?: run {
+            val (account, token) = requireCloudflareCredentials()
+            val body = gson.toJson(
+                ChatMessageRequest(
+                    model = TextModel.DEFAULT_CLOUDFLARE_ID,
+                    messages = messages,
+                    temperature = 0.7,
+                    max_tokens = ENHANCE_MAX_TOKENS,
+                    reasoning_effort = "low"
+                )
+            )
+            requestChatCompletion(cfChatUrl(account), "Bearer $token", body)
+        }
+        val cleaned = PromptCleaner.clean(content, ENHANCE_RESULT_LIMIT)
+        if (cleaned.isEmpty()) throw IOException(stringsContext.getString(R.string.text_empty))
+        return cleaned
+    }
+
+    // Не-стриминговый запрос к OpenAI-совместимому эндпоинту (Groq / Workers AI).
+    private suspend fun requestChatCompletion(url: String, auth: String, requestJson: String): String =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", auth)
+                .post(requestJson.toRequestBody(JSON))
+                .build()
+            NetworkModule.httpClient.newCall(request).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code}: ${raw.take(300)}")
+                parseCompletionContent(raw)
+            }
+        }
+
+    private fun parseCompletionContent(raw: String): String = runCatching {
+        val root = gson.fromJson(raw, JsonObject::class.java)
+        root.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
+            ?.getAsJsonObject("message")
+            ?.get("content")
+            ?.takeIf { it.isJsonPrimitive }
+            ?.asString
+    }.getOrNull().orEmpty()
+
+    private fun cfChatUrl(account: String): String =
+        "https://api.cloudflare.com/client/v4/accounts/$account/ai/v1/chat/completions"
+
     private suspend fun generateImage(prompt: String, imageModel: String?): File = withContext(Dispatchers.IO) {
         val (account, token) = requireCloudflareCredentials()
         val modelId = resolveImageModelId(imageModel)
-        val (width, height) = ImageSpec.generationSize(settings.getImageFormat())
-        val body = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("prompt", prompt)
-            .addFormDataPart("width", width.toString())
-            .addFormDataPart("height", height.toString())
-            .addFormDataPart("seed", Random.nextInt(0, Int.MAX_VALUE).toString())
-            .build()
+        // Стиль дописываем здесь, после перевода: суффикс английский и понятен генератору.
+        val styled = settings.getImageStyle().applyTo(prompt)
+        val body = ImageRequestFactory.generationBody(
+            prompt = styled,
+            format = settings.getImageFormat(),
+            modelId = modelId,
+            seed = Random.nextInt(0, Int.MAX_VALUE)
+        )
         saveDecodedImage(runImageRequest(account, modelId, token, body))
     }
 
@@ -455,11 +497,9 @@ class DefaultChatRepository(
             BitmapFactory.Options().apply { inSampleSize = sample }
         ) ?: throw IOException(stringsContext.getString(R.string.edit_source_missing))
         val scale = minOf(1f, ImageSpec.EDIT_INPUT_MAX.toFloat() / maxOf(bitmap.width, bitmap.height))
-        val scaled = Bitmap.createScaledBitmap(
-            bitmap,
+        val scaled = bitmap.scale(
             (bitmap.width * scale).toInt().coerceAtLeast(1),
-            (bitmap.height * scale).toInt().coerceAtLeast(1),
-            true
+            (bitmap.height * scale).toInt().coerceAtLeast(1)
         )
         val out = File(context.cacheDir, "edit_input_${System.currentTimeMillis()}.jpg")
         FileOutputStream(out).use { scaled.compress(Bitmap.CompressFormat.JPEG, 92, it) }
@@ -527,21 +567,23 @@ class DefaultChatRepository(
         isError = isError
     )
 
-    // Groq-идентификаторы моделей не существуют на Workers AI — маппим на CF-аналоги.
-    private fun cloudflareTextModel(groqId: String): String = when (groqId) {
-        SettingsRepository.TEXT_MODEL_GPT_120B -> "@cf/openai/gpt-oss-120b"
-        SettingsRepository.TEXT_MODEL_GPT_20B -> "@cf/openai/gpt-oss-20b"
-        SettingsRepository.TEXT_MODEL_QWEN_27B -> "@cf/qwen/qwen3.8-27b"
-        else -> CF_FALLBACK_TEXT_MODEL
-    }
+    // Groq-идентификаторы моделей не существуют на Workers AI — маппинг живёт в TextModel.
 
     companion object {
         private const val TEXT_CONTEXT_MESSAGES = 10
         private const val TEXT_MAX_TOKENS = 2048
         private const val GROQ_BLOCK_TTL_MS = 5 * 60 * 1000L
-        private const val CF_VISION_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct"
-        private const val CF_FALLBACK_TEXT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
-        private const val TEXT_SYSTEM_PROMPT =
-            "You are a helpful assistant. Answer in the language the user writes in. Be concise and accurate."
+        private const val GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+        private const val ENHANCE_MAX_TOKENS = 400
+        private const val ENHANCE_RESULT_LIMIT = 1000
+        private const val ENHANCE_SYSTEM_PROMPT =
+            "You rewrite short prompts into detailed English prompts for a text-to-image model. " +
+                "Add subject details, composition, lighting, colors, camera or art style and mood. " +
+                "Keep the user's intent and any text they want rendered in the image. " +
+                "Return ONLY the final prompt as one paragraph: no quotes, no explanations, max 90 words."
+
+
+        private val JSON = "application/json".toMediaType()
     }
 }

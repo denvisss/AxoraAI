@@ -8,9 +8,15 @@ fun interface StringResolver {
     fun get(@StringRes resId: Int, vararg args: Any): String
 }
 
+/**
+ * Строки под выбранный язык. Обёртка контекста кэшируется в [SettingsRepository.cachedLocale]:
+ * раньше `createConfigurationContext` вызывался на каждую строку, а ViewModel собирает
+ * тексты ошибок пачками.
+ */
 class ContextStringResolver(private val context: Context) : StringResolver {
-    override fun get(resId: Int, vararg args: Any): String {
-        val localized = SettingsRepository.wrapLocale(context)
-        return if (args.isEmpty()) localized.getString(resId) else localized.getString(resId, *args)
-    }
+
+    private val localized: Context by lazy { SettingsRepository.cachedLocale(context) }
+
+    override fun get(resId: Int, vararg args: Any): String =
+        if (args.isEmpty()) localized.getString(resId) else localized.getString(resId, *args)
 }

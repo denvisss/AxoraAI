@@ -7,7 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -105,11 +105,8 @@ fun GalleryScreen(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                items(images, key = { it.id }) { message ->
-                    GalleryThumb(message = message, onClick = {
-                        val index = images.indexOf(message)
-                        if (index >= 0) viewerIndex = index
-                    })
+                itemsIndexed(images, key = { _, message -> message.id }) { index, message ->
+                    GalleryThumb(message = message, onClick = { viewerIndex = index })
                 }
             }
         }
@@ -130,7 +127,7 @@ fun GalleryScreen(
 private fun GalleryThumb(message: ChatMessage, onClick: () -> Unit) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
-    val file = File(message.imageUrl.orEmpty())
+    val file = remember(message.imageUrl) { File(message.imageUrl.orEmpty()) }
 
     Box(
         modifier = Modifier
@@ -141,11 +138,15 @@ private fun GalleryThumb(message: ChatMessage, onClick: () -> Unit) {
         contentAlignment = Alignment.Center
     ) {
         if (file.exists()) {
-            val model = ImageRequest.Builder(context)
-                .data(file)
-                .size(240)
-                .crossfade(true)
-                .build()
+            // Один ImageRequest на файл: иначе каждый кадр сетки создаёт новый запрос
+            // и Coil заново декодирует превью.
+            val model = remember(file.path) {
+                ImageRequest.Builder(context)
+                    .data(file)
+                    .size(240)
+                    .crossfade(true)
+                    .build()
+            }
             Image(
                 painter = rememberAsyncImagePainter(model),
                 contentDescription = stringResource(R.string.cd_generated_image),

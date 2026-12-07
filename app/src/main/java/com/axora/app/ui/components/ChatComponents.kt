@@ -53,6 +53,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -70,44 +71,45 @@ import com.axora.app.domain.model.ImageFormat
 import com.axora.app.ui.copyToClipboard
 import com.axora.app.ui.theme.AxoraGradient
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 // Время под баблом: сегодня — HH:mm, раньше — dd.MM HH:mm.
-private val bubbleTimeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
-private val bubbleDateTimeFormat = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault())
+// java.time вместо SimpleDateFormat/DateFormat: раньше на каждое сообщение на каждом
+// кадре создавались Date и внутренний форматтер, теперь — только конвертация в зону.
+private val bubbleTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val bubbleDateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM HH:mm")
 
 fun formatBubbleTime(timestamp: Long): String {
-    val date = Date(timestamp)
-    val today = Date()
-    val isToday = android.text.format.DateFormat.format("yyyyMMdd", date)
-        .toString() == android.text.format.DateFormat.format("yyyyMMdd", today)
-    return if (isToday) bubbleTimeFormat.format(date) else bubbleDateTimeFormat.format(date)
+    val moment = Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault())
+    return if (moment.toLocalDate() == LocalDate.now()) {
+        bubbleTimeFormatter.format(moment)
+    } else {
+        bubbleDateTimeFormatter.format(moment)
+    }
 }
 
 fun isDifferentDay(previous: ChatMessage?, current: ChatMessage): Boolean =
     previous == null || dayKey(previous.timestamp) != dayKey(current.timestamp)
 
-private fun dayKey(timestamp: Long): String =
-    android.text.format.DateFormat.format("yyyyMMdd", Date(timestamp)).toString()
-
-// Заголовок-разделитель дня в чате: «Сегодня», «Вчера» или дата.
-private val dayFormat = SimpleDateFormat("dd MMMM", Locale.getDefault())
+private fun dayKey(timestamp: Long): LocalDate =
+    Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
 
 @Composable
 fun DaySeparator(timestamp: Long) {
     val scheme = MaterialTheme.colorScheme
-    val date = Date(timestamp)
-    val today = Date()
-    val yesterday = Date(today.time - 24L * 60 * 60 * 1000)
-    val fmt = "yyyyMMdd"
-    val label = when {
-        android.text.format.DateFormat.format(fmt, date).toString() == android.text.format.DateFormat.format(fmt, today).toString() ->
-            stringResource(R.string.day_today)
-        android.text.format.DateFormat.format(fmt, date).toString() == android.text.format.DateFormat.format(fmt, yesterday).toString() ->
-            stringResource(R.string.day_yesterday)
-        else -> dayFormat.format(date)
+    // Локаль берём из конфигурации приложения, а не Locale.getDefault(): иначе после
+    // смены языка в настройках месяц в разделителе оставался бы прежним.
+    val locale = LocalConfiguration.current.locales[0]
+    val dateFormatter = remember(locale) { DateTimeFormatter.ofPattern("dd MMMM", locale) }
+    val day = dayKey(timestamp)
+    val today = LocalDate.now()
+    val label = when (day) {
+        today -> stringResource(R.string.day_today)
+        today.minusDays(1) -> stringResource(R.string.day_yesterday)
+        else -> dateFormatter.format(day)
     }
     Text(
         text = label,
@@ -131,10 +133,13 @@ fun getGenerationTypeName(type: GenerationType): String = stringResource(
 )
 
 // Ширина бабла: доля от ширины экрана с потолком — на планшетах не разлетается, в альбомной не душит.
+// Размер берём из WindowInfo, а не из LocalConfiguration: конфигурация меняется редко и
+// считается по всему устройству (мультиокно/складные устройства учитывались неверно).
 @Composable
 fun adaptiveBubbleWidth(): androidx.compose.ui.unit.Dp {
-    val config = LocalConfiguration.current
-    return (config.screenWidthDp * 0.85f).dp.coerceAtMost(480.dp)
+    val density = LocalDensity.current
+    val widthDp = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
+    return (widthDp * 0.85f).coerceAtMost(480.dp)
 }
 
 fun getGenerationIcon(type: GenerationType) = when (type) {
@@ -319,17 +324,27 @@ fun GenerationTabs(
 
 // ========== Message Bubbles ==========
 
+/**
+ * Действия над сообщением. Один экземпляр на экран (remember в ChatScreen): раньше
+ * семь лямбд создавались заново на каждый кадр, из-за чего Compose не мог пропустить
+ * перекомпоновку баблов во время стриминга ответа.
+ */
+@Immutable
+data class MessageActions(
+    val onRetry: (ChatMessage) -> Unit,
+    val onClick: (ChatMessage) -> Unit,
+    val onImageClick: (ChatMessage) -> Unit,
+    val onDownload: (ChatMessage) -> Unit,
+    val onShare: (ChatMessage) -> Unit,
+    val onEditImage: (ChatMessage) -> Unit,
+    val onRegenerate: (ChatMessage) -> Unit
+)
+
 @Composable
 fun MessageBubble(
     message: ChatMessage,
-    modifier: Modifier = Modifier,
-    onRetry: () -> Unit,
-    onClick: () -> Unit,
-    onImageClick: () -> Unit,
-    onDownload: () -> Unit,
-    onShare: () -> Unit,
-    onEditImage: () -> Unit,
-    onRegenerate: () -> Unit
+    actions: MessageActions,
+    modifier: Modifier = Modifier
 ) {
     val isUser = message.isUser()
     val context = LocalContext.current
@@ -360,7 +375,7 @@ fun MessageBubble(
                     .widthIn(max = adaptiveBubbleWidth())
                     .clip(bubbleShape)
                     .background(bubbleColor, bubbleShape)
-                    .clickable { onClick() }
+                    .clickable { actions.onClick(message) }
                     .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 if (!isUser && message.generationType == GenerationType.TEXT && !message.isError) {
@@ -381,7 +396,7 @@ fun MessageBubble(
         when (message.generationType) {
             GenerationType.IMAGE -> if (message.isImageMessage()) {
                 Spacer(Modifier.height(6.dp))
-                ImagePreview(message.imageUrl!!, onImageClick)
+                ImagePreview(message.imageUrl!!) { actions.onImageClick(message) }
             }
             GenerationType.VIDEO -> if (message.isVideoMessage()) {
                 Spacer(Modifier.height(6.dp))
@@ -406,7 +421,7 @@ fun MessageBubble(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
-                    onClick = onDownload,
+                    onClick = { actions.onDownload(message) },
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
@@ -417,7 +432,7 @@ fun MessageBubble(
                     )
                 }
                 IconButton(
-                    onClick = onShare,
+                    onClick = { actions.onShare(message) },
                     modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
@@ -429,7 +444,7 @@ fun MessageBubble(
                 }
                 if (message.isImageMessage()) {
                     IconButton(
-                        onClick = onEditImage,
+                        onClick = { actions.onEditImage(message) },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
@@ -442,7 +457,7 @@ fun MessageBubble(
                 }
                 if (message.originalPrompt != null || (!isUser && message.generationType == GenerationType.TEXT)) {
                     IconButton(
-                        onClick = onRegenerate,
+                        onClick = { actions.onRegenerate(message) },
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
@@ -482,7 +497,7 @@ fun MessageBubble(
         if (message.isError) {
             Spacer(Modifier.height(4.dp))
             FilledTonalButton(
-                onClick = onRetry,
+                onClick = { actions.onRetry(message) },
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = scheme.errorContainer,
                     contentColor = scheme.onErrorContainer
@@ -499,16 +514,20 @@ fun MessageBubble(
 @Composable
 private fun ImagePreview(path: String, onClick: () -> Unit) {
     val context = LocalContext.current
-    val file = File(path)
+    val file = remember(path) { File(path) }
     if (file.exists()) {
         val density = LocalDensity.current
         val widthPx = with(density) { 260.dp.roundToPx() }
         val heightPx = with(density) { 320.dp.roundToPx() }
-        val model = ImageRequest.Builder(context)
-            .data(file)
-            .size(widthPx, heightPx)
-            .crossfade(true)
-            .build()
+        // Запрос собираем один раз: иначе на каждый кадр списка создаётся новый
+        // ImageRequest, и Coil перезапускает загрузку/декодирование.
+        val model = remember(file.path, widthPx, heightPx) {
+            ImageRequest.Builder(context)
+                .data(file)
+                .size(widthPx, heightPx)
+                .crossfade(true)
+                .build()
+        }
         Image(
             painter = rememberAsyncImagePainter(model),
             contentDescription = stringResource(R.string.cd_generated_image),

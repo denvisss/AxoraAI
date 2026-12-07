@@ -24,12 +24,7 @@ class ModelCatalogClient(
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) error("HTTP ${response.code}")
                 val raw = response.body?.string() ?: error("Empty body")
-                val parsed = gson.fromJson(raw, CloudflareModelsResponse::class.java)
-                    ?: error("Bad JSON")
-                parsed.result
-                    ?.filter { it.availability?.contains("public") == true }
-                    ?.mapNotNull { it.name }
-                    .orEmpty()
+                parseCloudflareImageModels(raw)
             }
         }
 
@@ -49,12 +44,37 @@ class ModelCatalogClient(
                 parsed.data.orEmpty().mapNotNull { it.id }
             }
         }
+
+    /**
+     * Разбор ответа `/ai/models/search`.
+     *
+     * Поля ответа менялись между версиями API: где-то есть `availability`, где-то только
+     * `name`/`id`. Раньше жёсткий фильтр по `availability` мог обнулить список и выключить
+     * живой каталог целиком, поэтому фильтруем только если поле реально пришло.
+     */
+    fun parseCloudflareImageModels(raw: String): List<String> {
+        val parsed = runCatching {
+            gson.fromJson(raw, CloudflareModelsResponse::class.java)
+        }.getOrNull() ?: return emptyList()
+        return parsed.result.orEmpty()
+            .asSequence()
+            .filter { info ->
+                val availability = info.availability
+                availability == null || availability.any { it.equals("public", ignoreCase = true) }
+            }
+            .mapNotNull { it.name ?: it.id }
+            .map { it.trim() }
+            .filter { it.startsWith("@cf/") }
+            .distinct()
+            .toList()
+    }
 }
 
 data class CloudflareModelsResponse(val result: List<CloudflareModelInfo>?)
 
 data class CloudflareModelInfo(
     val name: String? = null,
+    val id: String? = null,
     val availability: List<String>? = null,
     val task: CloudflareModelTask? = null
 )

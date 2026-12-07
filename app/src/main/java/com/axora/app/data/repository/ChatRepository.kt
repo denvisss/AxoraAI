@@ -3,6 +3,7 @@ package com.axora.app.data.repository
 import com.axora.app.domain.model.ChatMessage
 import com.axora.app.domain.model.GenerationType
 import com.axora.app.domain.model.ImageFormat
+import com.axora.app.domain.model.ImageStyle
 import kotlinx.coroutines.flow.Flow
 import java.io.File
 
@@ -26,10 +27,23 @@ interface ChatRepository {
     ): String = generateText(prompt, history).also { onDelta(it) }
     suspend fun editImage(source: File, instruction: String, imageModel: String? = null): File
     suspend fun translateToEnglish(text: String): String
+
+    /**
+     * Переписывает короткий промпт в подробный английский для генератора картинок.
+     * Дефолт возвращает исходный текст — фейковым репозиториям в тестах ничего менять не нужно.
+     */
+    suspend fun enhancePrompt(prompt: String): String = prompt
+
     suspend fun autoSaveToGallery(message: ChatMessage)
     suspend fun deleteMediaOf(message: ChatMessage)
     fun getImageFormat(): ImageFormat
     fun setImageFormat(format: ImageFormat)
+    fun getImageStyle(): ImageStyle
+    fun setImageStyle(style: ImageStyle)
+    fun getPersonaId(): String
+    fun setPersonaId(id: String)
+    fun getCustomSystemPrompt(): String
+    fun setCustomSystemPrompt(prompt: String)
     fun getImageModel(): String
     fun setImageModel(modelId: String)
     fun getTextModel(): String
